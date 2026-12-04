@@ -1,4 +1,4 @@
-name: Build and Release OnePlus Kernels
+name: test1
 
 permissions:
   contents: write
