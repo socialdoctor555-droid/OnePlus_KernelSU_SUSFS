@@ -1,4 +1,4 @@
-name: Build OnePlus 13R Kernel (KernelSU + SUSFS)
+name: Build OnePlus 13R Kernel_DroidVM (KernelSU + SUSFS)
 
 # Place this file at .github/workflows/build-op13r-kernel.yml in YOUR FORK of
 # https://github.com/WildKernels/OnePlus_KernelSU_SUSFS
