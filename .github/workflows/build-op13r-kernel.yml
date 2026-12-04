@@ -1,0 +1,411 @@
+name: Build OnePlus 13R Kernel (KernelSU + SUSFS)
+
+# Place this file at .github/workflows/build-op13r-kernel.yml in YOUR FORK of
+# https://github.com/WildKernels/OnePlus_KernelSU_SUSFS
+# It relies on files that already exist in that repo:
+#   - configs/*.json                        (device matrix; OP13r = SM8650 / android14-6.1)
+#   - .github/actions/build-kernel          (composite build action)
+#   - .github/actions/disk-cleanup          (composite cleanup action)
+#   - .github/workflows/mirror-toolchains.yml (only if you tick mirror_toolchains)
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_model:
+        description: 'Device model as named in configs/*.json ("model" field)'
+        required: true
+        type: string
+        default: 'OP13r'
+      os_version:
+        description: 'OxygenOS/ColorOS base your phone is running (config "os_version")'
+        required: true
+        type: choice
+        options: [A16, A15, A14]
+        default: A16
+      make_release:
+        description: 'Create a (draft) GitHub release with the zip'
+        required: true
+        type: boolean
+        default: false
+      ksu_options:
+        description: 'KernelSU build json'
+        required: true
+        type: string
+        default: '[{"type":"ksun","hash":"59c3efbd37580a124f8280f5761a8c317fc331e7"}]'
+      susfs_branch_or_commit:
+        description: 'SUSFS branch/commit for android14-6.1 (blank = gki-android14-6.1)'
+        type: string
+        default: '69b8e734920b8f9ed885ab8d112969719698e242'
+      optimize_level:
+        description: 'Compiler optimization level'
+        required: true
+        type: choice
+        options: [O2, O3]
+        default: O2
+      mlgo:
+        description: 'Enable MLGO (ML guided optimization)'
+        type: boolean
+        default: true
+      clean_build:
+        description: 'Clean build (no ccache)'
+        type: boolean
+        default: false
+      debug:
+        description: 'Debug mode (extra artifacts/logs)'
+        type: boolean
+        default: false
+      mirror_toolchains:
+        description: 'Sync toolchains before build (rarely needed)'
+        type: boolean
+        default: false
+      build_timestamp:
+        description: 'Custom uname -a timestamp, e.g. "Tue Feb 10 10:01:02 UTC 2026". Empty = now'
+        type: string
+        default: ''
+
+jobs:
+  set-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      ksu_resolved_hash: ${{ steps.gen.outputs.ksu_resolved_hash }}
+      ksu_options_normalized: ${{ steps.gen.outputs.ksu_options_normalized }}
+      susfs_hash: ${{ steps.gen.outputs.susfs_hash }}
+      susfs_base_version: ${{ steps.gen.outputs.susfs_base_version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEVICE: ${{ inputs.device_model }}
+      OS_VERSION: ${{ inputs.os_version }}
+      KSU_OPTIONS_RAW: ${{ inputs.ksu_options }}
+      SUSFS_INPUT: ${{ inputs.susfs_branch_or_commit }}
+    steps:
+      - name: 📥 Checkout (configs only)
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            configs/
+          sparse-checkout-cone-mode: false
+
+      - name: 🔍 Generate build matrix
+        id: gen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # ---- KSU options ----
+          ksu_norm=$(echo "$KSU_OPTIONS_RAW" | jq -c '
+            map(if .type then
+                  .type |= ascii_upcase
+                  | if .hash == null then
+                      (if .type == "KSUN" then .hash = "dev"
+                       elif .type == "KSU" then .hash = "main"
+                       else . end)
+                    else . end
+                else error("No type found") end)')
+          echo "ksu_options_normalized=$ksu_norm" >> "$GITHUB_OUTPUT"
+
+          # ---- Device matrix (single device) ----
+          find configs -name '*.json' -print0 | xargs -0 jq -s 'flatten' > all.json
+          filtered=$(jq -c --arg m "$DEVICE" --arg os "$OS_VERSION" \
+            '[ .[] | select(.model == $m and .os_version == $os) ]' all.json)
+
+          if [ "$(jq length <<<"$filtered")" -eq 0 ]; then
+            echo "::error::No config for model='$DEVICE' os_version='$OS_VERSION'. Available:"
+            jq -r '.[] | "  - \(.model) (\(.os_version), \(.android_version)-\(.kernel_version))"' all.json
+            exit 1
+          fi
+
+          # ---- Resolve KernelSU ref ----
+          ksu_type=$(jq -r '.[0].type' <<<"$ksu_norm")
+          ksu_ref=$(jq -r '.[0].hash' <<<"$ksu_norm")
+          if [ "$ksu_type" = "KSUN" ]; then owner=KernelSU-Next; name=KernelSU-Next
+          else owner=tiann; name=KernelSU; fi
+
+          Q='query($owner:String!,$name:String!,$h:String!,$t:String!,$o:String!){
+            repository(owner:$owner,name:$name){
+              hb: ref(qualifiedName:$h){ t: target{ ... on Commit { o: oid } } }
+              ht: ref(qualifiedName:$t){ t: target{ ... on Commit { o: oid } } }
+              ho: object(expression:$o){ ... on Commit { o: oid } }
+            }}'
+          ksu_sha=""
+          for i in 1 2 3; do
+            if R=$(gh api graphql -f query="$Q" -f owner="$owner" -f name="$name" \
+                 -f h="refs/heads/$ksu_ref" -f t="refs/tags/$ksu_ref" -f o="$ksu_ref"); then
+              ksu_sha=$(jq -r '.data.repository | (.hb.t.o // .ht.t.o // .ho.o // "")' <<<"$R")
+              break
+            fi
+            sleep 5
+          done
+          [ -n "$ksu_sha" ] || { echo "::error::Cannot resolve $ksu_ref in $owner/$name"; exit 1; }
+          echo "ksu_resolved_hash=$ksu_sha" >> "$GITHUB_OUTPUT"
+
+          # ---- Resolve SUSFS ref (GitLab) ----
+          av=$(jq -r '.[0].android_version' <<<"$filtered")
+          kv=$(jq -r '.[0].kernel_version' <<<"$filtered")
+          susfs_enabled=$(jq -r '.[0].susfs // true' <<<"$filtered")
+          susfs_sha="unknown"; susfs_ver="unknown"
+          if [ "$susfs_enabled" = "true" ]; then
+            ref="${SUSFS_INPUT:-gki-$av-$kv}"
+            GQ="{ project(fullPath: \"simonpunk/susfs4ksu\") { repository { ch: commit(ref: \"$ref\") { sha } blobs(paths: [\"kernel_patches/include/linux/susfs.h\"], ref: \"$ref\") { nodes { rawBlob } } } } }"
+            ok=0
+            for i in 1 2 3; do
+              if RESP=$(curl -s --fail -G "https://gitlab.com/api/graphql" --data-urlencode "query=$GQ"); then
+                susfs_sha=$(jq -r '.data.project.repository.ch.sha // empty' <<<"$RESP")
+                if [ -n "$susfs_sha" ]; then
+                  susfs_ver=$(jq -r '.data.project.repository.blobs.nodes[0].rawBlob // empty' <<<"$RESP" \
+                    | grep '#define SUSFS_VERSION' | awk -F'"' '{print $2}' || true)
+                  susfs_ver=${susfs_ver:-unknown}
+                  ok=1; break
+                fi
+              fi
+              sleep 5
+            done
+            [ "$ok" = 1 ] || { echo "::error::Cannot resolve SUSFS ref '$ref'"; exit 1; }
+          fi
+          echo "susfs_hash=$susfs_sha" >> "$GITHUB_OUTPUT"
+          echo "susfs_base_version=$susfs_ver" >> "$GITHUB_OUTPUT"
+
+          # ---- Merge everything into the matrix ----
+          merged=$(jq -c --argjson ksu "$ksu_norm" --arg ksu_sha "$ksu_sha" --arg susfs_sha "$susfs_sha" '
+            [ .[] as $d | $ksu[] as $k
+              | $d + {ksu_type: $k.type, ksu_hash: $k.hash,
+                      ksu_resolved_hash: $ksu_sha, susfs_resolved_hash: $susfs_sha} ]' <<<"$filtered")
+          echo "matrix=$(jq -c '{include: .}' <<<"$merged")" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 🎯 Build plan"
+            echo "- Device: \`$DEVICE\` ($OS_VERSION, $av-$kv)"
+            echo "- KernelSU: \`$ksu_type\` \`$ksu_ref\` → \`$ksu_sha\`"
+            echo "- SUSFS: \`$susfs_sha\` (version \`$susfs_ver\`)"
+            echo "- Optimize: ${{ inputs.optimize_level }} | MLGO: ${{ inputs.mlgo }} | Clean: ${{ inputs.clean_build }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mirror_toolchain:
+    needs: set-matrix
+    if: ${{ inputs.mirror_toolchains }}
+    uses: ./.github/workflows/mirror-toolchains.yml
+    secrets: inherit
+
+  prepare_ccache:
+    name: Prepare ccache binary
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download custom ccache once
+        run: |
+          set -uo pipefail
+          url="https://raw.githubusercontent.com/WildKernels/kernel_patches/refs/heads/main/ccache/ccache-x86-64"
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if curl -LfsS --connect-timeout 30 --max-time 120 -H "User-Agent: Mozilla/5.0" "$url" -o ccache && [ -s ccache ]; then
+              ok=1; break
+            fi
+            sleep $(( attempt * 5 + RANDOM % 6 ))
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::warning::custom ccache download failed; build will use apt ccache"
+            rm -f ccache
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ccache-binary
+          path: ccache
+          retention-days: 1
+          if-no-files-found: warn
+
+  build:
+    name: build (${{ matrix.model }}, ${{ matrix.os_version }}, ${{ matrix.android_version }}-${{ matrix.kernel_version }}, ${{ matrix.ksu_type }})
+    needs: [set-matrix, mirror_toolchain, prepare_ccache]
+    if: |
+      !cancelled() &&
+      needs.set-matrix.result == 'success' &&
+      (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-matrix.outputs.matrix) }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: 🧹 Disk cleanup
+        if: ${{ matrix.disk_cleanup }}
+        uses: ./.github/actions/disk-cleanup
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential clang lld flex bison \
+            libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
+            libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz
+          sudo apt-get clean
+
+      - name: Get prebuilt ccache
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-binary
+          path: ccache-dl
+        continue-on-error: true
+
+      - name: Install custom ccache (fallback to apt)
+        run: |
+          if [ -s ccache-dl/ccache ]; then
+            sudo cp -f ccache-dl/ccache /usr/bin/ccache
+            sudo chmod +x /usr/bin/ccache
+          else
+            echo "::warning::using apt ccache"
+          fi
+          rm -rf ccache-dl
+          ccache --version | head -1
+
+      - name: ♻️ Configure ccache
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${{ github.workspace }}/.ccache"
+          mkdir -p "$CACHE_DIR"
+          SETTINGS=(
+            "CCACHE_DIR=$CACHE_DIR"
+            "CCACHE_MAXSIZE=12G"
+            "CCACHE_COMPILERCHECK=content"
+            "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+            "CCACHE_NOHASHDIR=true"
+            "CCACHE_IGNOREOPTIONS=--sysroot*"
+            "CCACHE_COMPRESSION=true"
+            "CCACHE_COMPRESSION_LEVEL=3"
+            "CCACHE_DIRECT=true"
+            "CCACHE_FILE_CLONE=true"
+            "CCACHE_INODE_CACHE=true"
+            "CCACHE_IS_KERNEL_COMPILING=true"
+            "CCACHE_UMASK=002"
+            "CCACHE_LOGFILE=${{ github.workspace }}/ccache.log"
+            "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
+          )
+          for s in "${SETTINGS[@]}"; do echo "$s" >> "$GITHUB_ENV"; done
+          if ccache --help 2>&1 | grep -q depend_mode; then echo "CCACHE_DEPEND=true" >> "$GITHUB_ENV"; fi
+
+      - name: 🧹 Prepare op_config_json (without KSU fields)
+        id: prepare_config
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+        run: |
+          echo "config_json=$(jq -c 'del(.ksu_type, .ksu_hash, .ksu_resolved_hash)' <<<"$MATRIX_JSON")" >> "$GITHUB_OUTPUT"
+
+      - name: 🔨 Build kernel
+        id: build
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ steps.prepare_config.outputs.config_json }}
+          ksu_type: ${{ matrix.ksu_type }}
+          ksu_branch_or_hash: ${{ matrix.ksu_resolved_hash }}
+          susfs_commit_hash_or_branch: ${{ matrix.susfs_resolved_hash }}
+          optimize_level: ${{ inputs.optimize_level }}
+          mlgo: ${{ inputs.mlgo }}
+          build_timestamp: ${{ inputs.build_timestamp }}
+          clean: ${{ inputs.clean_build }}
+          debug: ${{ inputs.debug }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 📝 Job summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.model }} (${{ matrix.os_version }}) - ${{ job.status }}"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| Kernel | ${{ steps.build.outputs.kernel_version }} |"
+            echo "| KSU (${{ matrix.ksu_type }}) | v${{ steps.build.outputs.ksu_version }} |"
+            echo "| SUSFS | ${{ steps.build.outputs.susfs_version }} |"
+            echo "| Build time | ${{ steps.build.outputs.build_time }}s |"
+            echo ""
+            echo "**Image SHA256:** \`${{ steps.build.outputs.image_sha256 }}\`"
+            echo "**AnyKernel3 zip SHA256:** \`${{ steps.build.outputs.zip_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🧹 Final cleanup
+        if: always()
+        run: |
+          sudo rm -rf "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/build" "$GITHUB_WORKSPACE/kernel/out" "$GITHUB_WORKSPACE/.repo" || true
+          command -v ccache >/dev/null && ccache -s || true
+          df -h /
+
+  release:
+    needs: [set-matrix, build]
+    runs-on: ubuntu-24.04
+    if: |
+      !cancelled() &&
+      inputs.make_release == true &&
+      needs.build.result == 'success'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      SUSFS_VER: ${{ needs.set-matrix.outputs.susfs_base_version }}
+      DEVICE: ${{ inputs.device_model }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: 🏷️ Create tag
+        run: |
+          prefix="${DEVICE}-${SUSFS_VER}"
+          last=$(git tag -l "${prefix}-r*" | sed "s/^${prefix}-r//" | sort -n | tail -1)
+          NEW_TAG="${prefix}-r$(( ${last:-0} + 1 ))"
+          echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_ENV"
+          git tag "$NEW_TAG"
+          git push origin "$NEW_TAG"
+
+      - name: 📥 Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ./downloaded-artifacts
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Download KernelSU Next manager
+        if: ${{ fromJSON(needs.set-matrix.outputs.ksu_options_normalized)[0].type == 'KSUN' }}
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        with:
+          ksu-type: ksun
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-matrix.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download KernelSU manager
+        if: ${{ fromJSON(needs.set-matrix.outputs.ksu_options_normalized)[0].type == 'KSU' }}
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        with:
+          ksu-type: ksu
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-matrix.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🚀 Create draft release and upload
+        run: |
+          rm -f ./downloaded-artifacts/ccache-binary*
+          cat > notes.md <<EOF
+          # ${DEVICE} kernel with KernelSU + SUSFS ${SUSFS_VER}
+
+          - Build ID: \`${{ github.run_id }}\`
+          - Optimization: \`${{ inputs.optimize_level }}\` | MLGO: \`${{ inputs.mlgo }}\`
+          - KernelSU ref: \`${{ needs.set-matrix.outputs.ksu_resolved_hash }}\`
+          - SUSFS commit: \`${{ needs.set-matrix.outputs.susfs_hash }}\`
+
+          Flash the AnyKernel3 zip with Kernel Flasher. Back up your boot/init_boot first.
+          Use the manager APK matching the version in the zip name, and the SUSFS module:
+          https://github.com/sidex15/ksu_module_susfs/releases
+          EOF
+          gh release create "$NEW_TAG" --repo "$REPO" \
+            --title "$DEVICE KernelSU + SUSFS $SUSFS_VER" \
+            --notes-file notes.md --draft
+          for f in ./downloaded-artifacts/*.zip ./downloaded-artifacts/*.apk; do
+            [ -f "$f" ] && gh release upload "$NEW_TAG" "$f" --repo "$REPO" --clobber
+          done
