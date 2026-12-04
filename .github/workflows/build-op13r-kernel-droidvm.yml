@@ -1,0 +1,583 @@
+name: Build OnePlus 13R Kernel (KernelSU + SUSFS)
+
+# Place this file at .github/workflows/build-op13r-kernel.yml in YOUR FORK of
+# https://github.com/WildKernels/OnePlus_KernelSU_SUSFS
+# It relies on files that already exist in that repo:
+#   - configs/*.json                        (device matrix; OP13r = SM8650 / android14-6.1)
+#   - .github/actions/build-kernel          (composite build action)
+#   - .github/actions/disk-cleanup          (composite cleanup action)
+#   - .github/workflows/mirror-toolchains.yml (only if you tick mirror_toolchains)
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_model:
+        description: 'Device model as named in configs/*.json ("model" field)'
+        required: true
+        type: string
+        default: 'OP13r'
+      os_version:
+        description: 'OxygenOS/ColorOS base your phone is running (config "os_version")'
+        required: true
+        type: choice
+        options: [A16, A15, A14]
+        default: A16
+      make_release:
+        description: 'Create a (draft) GitHub release with the zip'
+        required: true
+        type: boolean
+        default: false
+      ksu_options:
+        description: 'KernelSU build json'
+        required: true
+        type: string
+        default: '[{"type":"ksun","hash":"59c3efbd37580a124f8280f5761a8c317fc331e7"}]'
+      susfs_branch_or_commit:
+        description: 'SUSFS branch/commit for android14-6.1 (blank = gki-android14-6.1)'
+        type: string
+        default: '69b8e734920b8f9ed885ab8d112969719698e242'
+      optimize_level:
+        description: 'Compiler optimization level'
+        required: true
+        type: choice
+        options: [O2, O3]
+        default: O2
+      mlgo:
+        description: 'Enable MLGO (ML guided optimization)'
+        type: boolean
+        default: true
+      clean_build:
+        description: 'Clean build (no ccache)'
+        type: boolean
+        default: false
+      debug:
+        description: 'Debug mode (extra artifacts/logs)'
+        type: boolean
+        default: false
+      mirror_toolchains:
+        description: 'Sync toolchains before build (rarely needed)'
+        type: boolean
+        default: false
+      build_timestamp:
+        description: 'Custom uname -a timestamp, e.g. "Tue Feb 10 10:01:02 UTC 2026". Empty = now'
+        type: string
+        default: ''
+      gunyah_droidvm_patch:
+        description: 'Apply Gunyah fixes needed by DroidVM on SM8650 (vmalloc for big guests + SCM VMID fix)'
+        type: boolean
+        default: true
+
+jobs:
+  set-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      ksu_resolved_hash: ${{ steps.gen.outputs.ksu_resolved_hash }}
+      ksu_options_normalized: ${{ steps.gen.outputs.ksu_options_normalized }}
+      susfs_hash: ${{ steps.gen.outputs.susfs_hash }}
+      susfs_base_version: ${{ steps.gen.outputs.susfs_base_version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEVICE: ${{ inputs.device_model }}
+      OS_VERSION: ${{ inputs.os_version }}
+      KSU_OPTIONS_RAW: ${{ inputs.ksu_options }}
+      SUSFS_INPUT: ${{ inputs.susfs_branch_or_commit }}
+    steps:
+      - name: 📥 Checkout (configs only)
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            configs/
+          sparse-checkout-cone-mode: false
+
+      - name: 🔍 Generate build matrix
+        id: gen
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # ---- KSU options ----
+          ksu_norm=$(echo "$KSU_OPTIONS_RAW" | jq -c '
+            map(if .type then
+                  .type |= ascii_upcase
+                  | if .hash == null then
+                      (if .type == "KSUN" then .hash = "dev"
+                       elif .type == "KSU" then .hash = "main"
+                       else . end)
+                    else . end
+                else error("No type found") end)')
+          echo "ksu_options_normalized=$ksu_norm" >> "$GITHUB_OUTPUT"
+
+          # ---- Device matrix (single device) ----
+          find configs -name '*.json' -print0 | xargs -0 jq -s 'flatten' > all.json
+          filtered=$(jq -c --arg m "$DEVICE" --arg os "$OS_VERSION" \
+            '[ .[] | select(.model == $m and .os_version == $os) ]' all.json)
+
+          if [ "$(jq length <<<"$filtered")" -eq 0 ]; then
+            echo "::error::No config for model='$DEVICE' os_version='$OS_VERSION'. Available:"
+            jq -r '.[] | "  - \(.model) (\(.os_version), \(.android_version)-\(.kernel_version))"' all.json
+            exit 1
+          fi
+
+          # ---- Resolve KernelSU ref ----
+          ksu_type=$(jq -r '.[0].type' <<<"$ksu_norm")
+          ksu_ref=$(jq -r '.[0].hash' <<<"$ksu_norm")
+          if [ "$ksu_type" = "KSUN" ]; then owner=KernelSU-Next; name=KernelSU-Next
+          else owner=tiann; name=KernelSU; fi
+
+          Q='query($owner:String!,$name:String!,$h:String!,$t:String!,$o:String!){
+            repository(owner:$owner,name:$name){
+              hb: ref(qualifiedName:$h){ t: target{ ... on Commit { o: oid } } }
+              ht: ref(qualifiedName:$t){ t: target{ ... on Commit { o: oid } } }
+              ho: object(expression:$o){ ... on Commit { o: oid } }
+            }}'
+          ksu_sha=""
+          for i in 1 2 3; do
+            if R=$(gh api graphql -f query="$Q" -f owner="$owner" -f name="$name" \
+                 -f h="refs/heads/$ksu_ref" -f t="refs/tags/$ksu_ref" -f o="$ksu_ref"); then
+              ksu_sha=$(jq -r '.data.repository | (.hb.t.o // .ht.t.o // .ho.o // "")' <<<"$R")
+              break
+            fi
+            sleep 5
+          done
+          [ -n "$ksu_sha" ] || { echo "::error::Cannot resolve $ksu_ref in $owner/$name"; exit 1; }
+          echo "ksu_resolved_hash=$ksu_sha" >> "$GITHUB_OUTPUT"
+
+          # ---- Resolve SUSFS ref (GitLab) ----
+          av=$(jq -r '.[0].android_version' <<<"$filtered")
+          kv=$(jq -r '.[0].kernel_version' <<<"$filtered")
+          susfs_enabled=$(jq -r '.[0].susfs // true' <<<"$filtered")
+          susfs_sha="unknown"; susfs_ver="unknown"
+          if [ "$susfs_enabled" = "true" ]; then
+            ref="${SUSFS_INPUT:-gki-$av-$kv}"
+            GQ="{ project(fullPath: \"simonpunk/susfs4ksu\") { repository { ch: commit(ref: \"$ref\") { sha } blobs(paths: [\"kernel_patches/include/linux/susfs.h\"], ref: \"$ref\") { nodes { rawBlob } } } } }"
+            ok=0
+            for i in 1 2 3; do
+              if RESP=$(curl -s --fail -G "https://gitlab.com/api/graphql" --data-urlencode "query=$GQ"); then
+                susfs_sha=$(jq -r '.data.project.repository.ch.sha // empty' <<<"$RESP")
+                if [ -n "$susfs_sha" ]; then
+                  susfs_ver=$(jq -r '.data.project.repository.blobs.nodes[0].rawBlob // empty' <<<"$RESP" \
+                    | grep '#define SUSFS_VERSION' | awk -F'"' '{print $2}' || true)
+                  susfs_ver=${susfs_ver:-unknown}
+                  ok=1; break
+                fi
+              fi
+              sleep 5
+            done
+            [ "$ok" = 1 ] || { echo "::error::Cannot resolve SUSFS ref '$ref'"; exit 1; }
+          fi
+          echo "susfs_hash=$susfs_sha" >> "$GITHUB_OUTPUT"
+          echo "susfs_base_version=$susfs_ver" >> "$GITHUB_OUTPUT"
+
+          # ---- Merge everything into the matrix ----
+          merged=$(jq -c --argjson ksu "$ksu_norm" --arg ksu_sha "$ksu_sha" --arg susfs_sha "$susfs_sha" '
+            [ .[] as $d | $ksu[] as $k
+              | $d + {ksu_type: $k.type, ksu_hash: $k.hash,
+                      ksu_resolved_hash: $ksu_sha, susfs_resolved_hash: $susfs_sha} ]' <<<"$filtered")
+          echo "matrix=$(jq -c '{include: .}' <<<"$merged")" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 🎯 Build plan"
+            echo "- Device: \`$DEVICE\` ($OS_VERSION, $av-$kv)"
+            echo "- KernelSU: \`$ksu_type\` \`$ksu_ref\` → \`$ksu_sha\`"
+            echo "- SUSFS: \`$susfs_sha\` (version \`$susfs_ver\`)"
+            echo "- Optimize: ${{ inputs.optimize_level }} | MLGO: ${{ inputs.mlgo }} | Clean: ${{ inputs.clean_build }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mirror_toolchain:
+    needs: set-matrix
+    if: ${{ inputs.mirror_toolchains }}
+    uses: ./.github/workflows/mirror-toolchains.yml
+    secrets: inherit
+
+  prepare_ccache:
+    name: Prepare ccache binary
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download custom ccache once
+        run: |
+          set -uo pipefail
+          url="https://raw.githubusercontent.com/WildKernels/kernel_patches/refs/heads/main/ccache/ccache-x86-64"
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if curl -LfsS --connect-timeout 30 --max-time 120 -H "User-Agent: Mozilla/5.0" "$url" -o ccache && [ -s ccache ]; then
+              ok=1; break
+            fi
+            sleep $(( attempt * 5 + RANDOM % 6 ))
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::warning::custom ccache download failed; build will use apt ccache"
+            rm -f ccache
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ccache-binary
+          path: ccache
+          retention-days: 1
+          if-no-files-found: warn
+
+  build:
+    name: build (${{ matrix.model }}, ${{ matrix.os_version }}, ${{ matrix.android_version }}-${{ matrix.kernel_version }}, ${{ matrix.ksu_type }})
+    needs: [set-matrix, mirror_toolchain, prepare_ccache]
+    if: |
+      !cancelled() &&
+      needs.set-matrix.result == 'success' &&
+      (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-matrix.outputs.matrix) }}
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: 🧹 Disk cleanup
+        if: ${{ matrix.disk_cleanup }}
+        uses: ./.github/actions/disk-cleanup
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential clang lld flex bison \
+            libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
+            libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz
+          sudo apt-get clean
+
+      - name: Get prebuilt ccache
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-binary
+          path: ccache-dl
+        continue-on-error: true
+
+      - name: Install custom ccache (fallback to apt)
+        run: |
+          if [ -s ccache-dl/ccache ]; then
+            sudo cp -f ccache-dl/ccache /usr/bin/ccache
+            sudo chmod +x /usr/bin/ccache
+          else
+            echo "::warning::using apt ccache"
+          fi
+          rm -rf ccache-dl
+          ccache --version | head -1
+
+      - name: ♻️ Configure ccache
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${{ github.workspace }}/.ccache"
+          mkdir -p "$CACHE_DIR"
+          SETTINGS=(
+            "CCACHE_DIR=$CACHE_DIR"
+            "CCACHE_MAXSIZE=12G"
+            "CCACHE_COMPILERCHECK=content"
+            "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+            "CCACHE_NOHASHDIR=true"
+            "CCACHE_IGNOREOPTIONS=--sysroot*"
+            "CCACHE_COMPRESSION=true"
+            "CCACHE_COMPRESSION_LEVEL=3"
+            "CCACHE_DIRECT=true"
+            "CCACHE_FILE_CLONE=true"
+            "CCACHE_INODE_CACHE=true"
+            "CCACHE_IS_KERNEL_COMPILING=true"
+            "CCACHE_UMASK=002"
+            "CCACHE_LOGFILE=${{ github.workspace }}/ccache.log"
+            "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
+          )
+          for s in "${SETTINGS[@]}"; do echo "$s" >> "$GITHUB_ENV"; done
+          if ccache --help 2>&1 | grep -q depend_mode; then echo "CCACHE_DEPEND=true" >> "$GITHUB_ENV"; fi
+
+      - name: 🧹 Prepare op_config_json (without KSU fields)
+        id: prepare_config
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ toJSON(matrix) }}
+        run: |
+          echo "config_json=$(jq -c 'del(.ksu_type, .ksu_hash, .ksu_resolved_hash)' <<<"$MATRIX_JSON")" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # DroidVM / Gunyah fixes for SM8650 (8 Gen 3). Ported from:
+      #   Andy312432/android_kernel_samsung_sm8650_gunyah
+      #   3d87670  fix: large memory access      (drivers/virt/gunyah/vm_mgr_mm.c)
+      #   b2ffff2  fix SCM VMID share/reclaim    (drivers/virt/gunyah/gunyah_qcom.c)
+      # The kernel source is fetched INSIDE the build-kernel composite action, so
+      # this background watcher patches the tree as soon as it appears, before
+      # compilation. It is idempotent and re-applies if the tree is re-synced.
+      # ------------------------------------------------------------------
+      - name: 🩹 Start Gunyah patch watcher (DroidVM)
+        if: ${{ inputs.gunyah_droidvm_patch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/gunyah"
+          mkdir -p "$D"
+          rm -f "$D/status" "$D/stop" "$D/patched_at" "$D/watch.log"
+
+          cat > "$D/patch_gunyah.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          # exit 0 = patched / already patched, 1 = hard failure, 2 = tree not ready yet
+          import re, sys, pathlib
+
+          d = pathlib.Path(sys.argv[1])          # .../drivers/virt/gunyah
+          root = d.parents[2]
+          mm = d / "vm_mgr_mm.c"
+          qc = d / "gunyah_qcom.c"
+          if not mm.exists() or not qc.exists():
+              print("waiting: vm_mgr_mm.c or gunyah_qcom.c missing")
+              sys.exit(2)
+
+          def fail(msg):
+              print("FAILED: " + msg)
+              sys.exit(1)
+
+          def sub(pattern, repl, s, expect, label):
+              s, n = re.subn(pattern, repl, s)
+              if n != expect:
+                  fail("%s: expected %d match(es), got %d" % (label, expect, n))
+              return s
+
+          changed = False
+
+          # ---- 1) vm_mgr_mm.c : kcalloc/kfree -> kvcalloc/kvfree ----------------
+          s = mm.read_text()
+          if "kvcalloc(mapping->npages" not in s:
+              s = s.replace("kfree(mapping->pages);", "kvfree(mapping->pages);")
+              s = s.replace("kfree(mapping->parcel.mem_entries);",
+                            "kvfree(mapping->parcel.mem_entries);")
+              s = sub(r"mapping->pages\s*=\s*kcalloc\(mapping->npages,\s*sizeof\(\*mapping->pages\),\s*GFP_KERNEL_ACCOUNT\);",
+                      "/*\n\t * Large guests can require hundreds of KiB just for the pinned-page\n"
+                      "\t * pointer array; use vmalloc fallback rather than high-order kmalloc.\n\t */\n"
+                      "\tmapping->pages = kvcalloc(mapping->npages, sizeof(*mapping->pages),\n"
+                      "\t\t\t\t  GFP_KERNEL_ACCOUNT);",
+                      s, 1, "mapping->pages alloc")
+              s = sub(r"parcel->mem_entries\s*=\s*kcalloc\(parcel->n_mem_entries,\s*sizeof\(parcel->mem_entries\[0\]\),\s*GFP_KERNEL_ACCOUNT\);",
+                      "parcel->mem_entries = kvcalloc(parcel->n_mem_entries,\n"
+                      "\t\t\t\t       sizeof(parcel->mem_entries[0]),\n"
+                      "\t\t\t\t       GFP_KERNEL_ACCOUNT);",
+                      s, 1, "parcel->mem_entries alloc")
+              if "kfree(mapping->pages)" in s or "kfree(mapping->parcel.mem_entries)" in s:
+                  fail("leftover kfree() of a kvcalloc'd buffer")
+              if "<linux/mm.h>" not in s:
+                  s = re.sub(r"(#include\s+<[^>]+>\n)", r"\1#include <linux/mm.h>\n", s, count=1)
+              mm.write_text(s)
+              changed = True
+
+          # ---- 2) gunyah_qcom.c : SCM VMID handling -----------------------------
+          s = qc.read_text()
+          if "qcom_scm_map_vmid" not in s:
+              # make sure gh_rm_get_vmid() exists in this tree
+              found = False
+              for p in list((root / "include").rglob("gunyah*.h")) + list(d.rglob("*.[ch]")):
+                  try:
+                      if "gh_rm_get_vmid" in p.read_text(errors="ignore"):
+                          found = True
+                          break
+                  except OSError:
+                      pass
+              if not found:
+                  fail("gh_rm_get_vmid() not found in this kernel tree; patch b2ffff2 cannot apply as-is")
+
+              helper = ("static u16 qcom_scm_map_vmid(u16 vmid)\n{\n"
+                        "\tif (vmid <= QCOM_SCM_MAX_MANAGED_VMID)\n\t\treturn vmid;\n\n"
+                        "\treturn QCOM_SCM_RM_MANAGED_VMID;\n}\n\n")
+              s = sub(r"(static int qcom_scm_gh_rm_pre_mem_share\()",
+                      lambda m: helper + m.group(1), s, 1, "insert helper")
+
+              get_vmid = ("u16 self_vmid, vmid;\n\n\tret = gh_rm_get_vmid(rm, &self_vmid);\n"
+                          "\tif (ret)\n\t\treturn ret;")
+              s = sub(r"(u64\s+src,\s*src_cpy;\s*int\s+ret\s*=\s*0,\s*i,\s*n;\s*)u16\s+vmid;",
+                      lambda m: m.group(1) + get_vmid, s, 1, "pre_mem_share decls")
+              s = sub(r"(u64\s+src\s*=\s*0,\s*src_cpy;\s*int\s+ret\s*=\s*0,\s*i,\s*n;\s*)u16\s+vmid;",
+                      lambda m: m.group(1) + get_vmid, s, 1, "post_mem_reclaim decls")
+
+              s = sub(r"if\s*\(vmid\s*<=\s*QCOM_SCM_MAX_MANAGED_VMID\)\s*new_perms\[n\]\.vmid\s*=\s*vmid;\s*else\s*new_perms\[n\]\.vmid\s*=\s*QCOM_SCM_RM_MANAGED_VMID;",
+                      "new_perms[n].vmid = qcom_scm_map_vmid(vmid);", s, 1, "new_perms vmid")
+              s = sub(r"src\s*=\s*BIT_ULL\(QCOM_SCM_VMID_HLOS\);",
+                      "src = BIT_ULL(qcom_scm_map_vmid(self_vmid));", s, 1, "HLOS src")
+              s = sub(r"if\s*\(vmid\s*<=\s*QCOM_SCM_MAX_MANAGED_VMID\)\s*src\s*\|=\s*(?:BIT_ULL\(vmid\)|\(1ull\s*<<\s*vmid\));\s*else\s*src\s*\|=\s*(?:BIT_ULL\(QCOM_SCM_RM_MANAGED_VMID\)|\(1ull\s*<<\s*QCOM_SCM_RM_MANAGED_VMID\));",
+                      "src |= BIT_ULL(qcom_scm_map_vmid(vmid));", s, 2, "src vmid mask")
+              qc.write_text(s)
+              changed = True
+
+          print("patched" if changed else "already patched")
+          sys.exit(0)
+          PYEOF
+
+          cat > "$D/watch.sh" <<'WEOF'
+          #!/usr/bin/env bash
+          D="$1"
+          declare -A state last
+          while [ ! -e "$D/stop" ]; do
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              dir=$(dirname "$f")
+              [ "${state[$dir]:-}" = "FAIL" ] && continue
+              age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || date +%s) ))
+              [ "$age" -ge 3 ] || continue          # let git finish writing the file
+              out=$(python3 "$D/patch_gunyah.py" "$dir" 2>&1); rc=$?
+              case $rc in
+                0) state[$dir]="OK"; [ "$out" = "patched" ] && touch "$D/patched_at" ;;
+                1) state[$dir]="FAIL" ;;
+                *) state[$dir]="WAIT" ;;
+              esac
+              if [ "${last[$dir]:-}" != "$rc:$out" ]; then
+                echo "[$(date +%T)] $dir rc=$rc $out" >> "$D/watch.log"
+                last[$dir]="$rc:$out"
+              fi
+            done < <(find "$GITHUB_WORKSPACE" "$HOME" -maxdepth 10 \
+                       \( -name .repo -o -name .git -o -name out -o -name .ccache -o -name .cache \
+                          -o -name node_modules -o -name _temp -o -name _tool -o -name actions-runner \) -prune \
+                       -o -path '*/drivers/virt/gunyah/vm_mgr_mm.c' -print 2>/dev/null | sort -u)
+            : > "$D/status.tmp"
+            for k in "${!state[@]}"; do echo "${state[$k]} $k" >> "$D/status.tmp"; done
+            mv -f "$D/status.tmp" "$D/status"
+            sleep 4
+          done
+          WEOF
+          chmod +x "$D/watch.sh"
+          nohup setsid bash "$D/watch.sh" "$D" > /dev/null 2>&1 &
+          echo "Gunyah patch watcher started (pid $!)"
+
+      - name: 🔨 Build kernel
+        id: build
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ steps.prepare_config.outputs.config_json }}
+          ksu_type: ${{ matrix.ksu_type }}
+          ksu_branch_or_hash: ${{ matrix.ksu_resolved_hash }}
+          susfs_commit_hash_or_branch: ${{ matrix.susfs_resolved_hash }}
+          optimize_level: ${{ inputs.optimize_level }}
+          mlgo: ${{ inputs.mlgo }}
+          build_timestamp: ${{ inputs.build_timestamp }}
+          clean: ${{ inputs.clean_build }}
+          debug: ${{ inputs.debug }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: ✅ Verify Gunyah patch was applied
+        if: ${{ always() && inputs.gunyah_droidvm_patch }}
+        shell: bash
+        run: |
+          D="$RUNNER_TEMP/gunyah"
+          sleep 6
+          touch "$D/stop"
+          echo "--- watcher log ---"; cat "$D/watch.log" 2>/dev/null || echo "(empty)"
+          echo "--- status ---";      cat "$D/status"    2>/dev/null || echo "(none)"
+
+          if ! grep -q '^OK ' "$D/status" 2>/dev/null || grep -q '^FAIL ' "$D/status"; then
+            echo "::error::Gunyah/DroidVM patch was NOT applied cleanly (see watcher log above). Do not flash this kernel for DroidVM."
+            exit 1
+          fi
+
+          # Best effort: make sure the object was compiled AFTER the patch landed
+          if [ -e "$D/patched_at" ]; then
+            while IFS= read -r o; do
+              if [ "$o" -nt "$D/patched_at" ]; then echo "✅ $o built after patch"
+              else echo "::warning::$o is older than the patch; vm_mgr_mm may have been compiled unpatched"; fi
+            done < <(find "$GITHUB_WORKSPACE" "$HOME" -maxdepth 12 -name vm_mgr_mm.o 2>/dev/null)
+          fi
+          echo "✅ Gunyah/DroidVM patch applied" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 📝 Job summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.model }} (${{ matrix.os_version }}) - ${{ job.status }}"
+            echo ""
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| Kernel | ${{ steps.build.outputs.kernel_version }} |"
+            echo "| KSU (${{ matrix.ksu_type }}) | v${{ steps.build.outputs.ksu_version }} |"
+            echo "| SUSFS | ${{ steps.build.outputs.susfs_version }} |"
+            echo "| Build time | ${{ steps.build.outputs.build_time }}s |"
+            echo ""
+            echo "**Image SHA256:** \`${{ steps.build.outputs.image_sha256 }}\`"
+            echo "**AnyKernel3 zip SHA256:** \`${{ steps.build.outputs.zip_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🧹 Final cleanup
+        if: always()
+        run: |
+          sudo rm -rf "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/build" "$GITHUB_WORKSPACE/kernel/out" "$GITHUB_WORKSPACE/.repo" || true
+          command -v ccache >/dev/null && ccache -s || true
+          df -h /
+
+  release:
+    needs: [set-matrix, build]
+    runs-on: ubuntu-24.04
+    if: |
+      !cancelled() &&
+      inputs.make_release == true &&
+      needs.build.result == 'success'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      SUSFS_VER: ${{ needs.set-matrix.outputs.susfs_base_version }}
+      DEVICE: ${{ inputs.device_model }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: 🏷️ Create tag
+        run: |
+          prefix="${DEVICE}-${SUSFS_VER}"
+          last=$(git tag -l "${prefix}-r*" | sed "s/^${prefix}-r//" | sort -n | tail -1)
+          NEW_TAG="${prefix}-r$(( ${last:-0} + 1 ))"
+          echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_ENV"
+          git tag "$NEW_TAG"
+          git push origin "$NEW_TAG"
+
+      - name: 📥 Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ./downloaded-artifacts
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Download KernelSU Next manager
+        if: ${{ fromJSON(needs.set-matrix.outputs.ksu_options_normalized)[0].type == 'KSUN' }}
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        with:
+          ksu-type: ksun
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-matrix.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download KernelSU manager
+        if: ${{ fromJSON(needs.set-matrix.outputs.ksu_options_normalized)[0].type == 'KSU' }}
+        uses: nullptr-t-oss/composite_actions/fetch_ksu_manager@main
+        with:
+          ksu-type: ksu
+          dist-dir: ./downloaded-artifacts
+          commit-hash: ${{ needs.set-matrix.outputs.ksu_resolved_hash }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🚀 Create draft release and upload
+        run: |
+          rm -f ./downloaded-artifacts/ccache-binary*
+          cat > notes.md <<EOF
+          # ${DEVICE} kernel with KernelSU + SUSFS ${SUSFS_VER}
+
+          - Build ID: \`${{ github.run_id }}\`
+          - Optimization: \`${{ inputs.optimize_level }}\` | MLGO: \`${{ inputs.mlgo }}\`
+          - KernelSU ref: \`${{ needs.set-matrix.outputs.ksu_resolved_hash }}\`
+          - SUSFS commit: \`${{ needs.set-matrix.outputs.susfs_hash }}\`
+          - Gunyah/DroidVM patch: \`${{ inputs.gunyah_droidvm_patch }}\`
+
+          Flash the AnyKernel3 zip with Kernel Flasher. Back up your boot/init_boot first.
+          Use the manager APK matching the version in the zip name, and the SUSFS module:
+          https://github.com/sidex15/ksu_module_susfs/releases
+          EOF
+          gh release create "$NEW_TAG" --repo "$REPO" \
+            --title "$DEVICE KernelSU + SUSFS $SUSFS_VER" \
+            --notes-file notes.md --draft
+          for f in ./downloaded-artifacts/*.zip ./downloaded-artifacts/*.apk; do
+            [ -f "$f" ] && gh release upload "$NEW_TAG" "$f" --repo "$REPO" --clobber
+          done
